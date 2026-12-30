@@ -1,0 +1,79 @@
+name: Publish Signed Test 18 Release
+on:
+  workflow_dispatch:
+    inputs:
+      staging_ref:
+        description: Temporary staging branch containing split binary chunks
+        required: true
+        default: staging-t18-73
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout staging chunks
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.staging_ref }}
+          path: _staging
+          persist-credentials: false
+      - name: Assemble, verify, package ZIP, and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: lab-test18-73
+          APK_FILE: AiTechApp-Lab-Test18.apk
+          ZIP_FILE: AiTechApp-Lab-Test18.zip
+          APK_SHA256: 43e0fa64b21352c8afbcf1a4fc40e303e7c552b1b4329acc9a09658b82983b02
+          ZIP_SHA256: 935734cb4059160b1f08785c8898f573905d240cbefa7b6e62daf5ed9fd05dcb
+          CERT_SHA256: 80702a9aafbb6a1fc6569dbb3456ea06033e882f5cd8d8a182e7718bf7003c23
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          cat "$GITHUB_WORKSPACE"/_staging/chunks/part_* > "$APK_FILE"
+          echo "$APK_SHA256  $APK_FILE" | sha256sum --check -
+
+          tools=$(dirname "$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)")
+          "$tools/zipalign" -c -P 16 4 "$APK_FILE"
+          "$tools/apksigner" verify --verbose --print-certs "$APK_FILE" | tee verify.txt
+          grep -Fq "certificate SHA-256 digest: $CERT_SHA256" verify.txt
+          grep -Fq "Verified using v2 scheme (APK Signature Scheme v2): true" verify.txt
+          grep -Fq "Verified using v3 scheme (APK Signature Scheme v3): true" verify.txt
+          "$tools/aapt2" dump badging "$APK_FILE" > badging.txt
+          grep -Fq "package: name='in.aitechapp.app' versionCode='73' versionName='18.0.0-test'" badging.txt
+          ! "$tools/aapt2" dump permissions "$APK_FILE" | grep -Fq "MANAGE_EXTERNAL_STORAGE"
+
+          python3 - <<'PY'
+          import zipfile
+          zi = zipfile.ZipInfo('AiTechApp-Lab-Test18.apk', date_time=(2026, 12, 30, 0, 6, 16))
+          zi.compress_type = zipfile.ZIP_STORED
+          zi.create_system = 3
+          zi.external_attr = 0x81a40000
+          with zipfile.ZipFile('AiTechApp-Lab-Test18.zip', 'w') as z, open('AiTechApp-Lab-Test18.apk', 'rb') as f:
+              with z.open(zi, 'w', force_zip64=False) as dest:
+                  while True:
+                      b = f.read(4 * 1024 * 1024)
+                      if not b:
+                          break
+                      dest.write(b)
+          PY
+          echo "$ZIP_SHA256  $ZIP_FILE" | sha256sum --check -
+
+          gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+          gh release create "$TAG" "$APK_FILE" "$ZIP_FILE" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --prerelease \
+            --title "AiTechApp Lab • Test 18" \
+            --notes "Direct binary download for AiTechApp Lab Test 18 (versionCode=73, 18.0.0-test, Beta cert 80702a9a...3c23). Extract AiTechApp-Lab-Test18.zip if your mobile browser flags raw APK downloads."
+
+          mkdir -p dl_check
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$APK_FILE" --dir dl_check
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$ZIP_FILE" --dir dl_check
+          echo "$APK_SHA256  dl_check/$APK_FILE" | sha256sum --check -
+          echo "$ZIP_SHA256  dl_check/$ZIP_FILE" | sha256sum --check -
